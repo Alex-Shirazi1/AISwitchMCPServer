@@ -68,6 +68,7 @@ test("MCP server supports end-to-end session continuity flow", async () => {
     assert.ok(toolNames.includes("start_session"));
     assert.ok(toolNames.includes("append_progress"));
     assert.ok(toolNames.includes("generate_handoff"));
+    assert.ok(toolNames.includes("continue_task"));
 
     const start = await client.callTool({
       name: "start_session",
@@ -94,6 +95,20 @@ test("MCP server supports end-to-end session continuity flow", async () => {
         files_modified: ["src/server.ts", "src/storage.ts"],
       },
     });
+
+    const continued = await client.callTool({
+      name: "continue_task",
+      arguments: {
+        user_request: "continue MCP continuity bridge feature",
+        target_assistant: "Cursor",
+      },
+    });
+
+    const continuedPayload = getStructuredContent(continued);
+    const continuedSession = continuedPayload.session as { id: string };
+    const quickContinueInstruction = continuedPayload.quick_continue_instruction as string;
+    assert.equal(continuedSession.id, session.id);
+    assert.match(quickContinueInstruction, /continue/i);
 
     const latest = await client.callTool({
       name: "get_latest_session",

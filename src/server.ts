@@ -16,6 +16,26 @@ import { Session } from "./types.js";
 const SESSION_STATUS = z.enum(["in_progress", "paused", "completed"]);
 
 type SessionStatus = Session["status"];
+const CONTINUE_QUERY_STOP_WORDS = new Set([
+  "a",
+  "an",
+  "and",
+  "continue",
+  "feature",
+  "for",
+  "i",
+  "in",
+  "it",
+  "my",
+  "on",
+  "please",
+  "resume",
+  "task",
+  "the",
+  "this",
+  "to",
+  "work",
+]);
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -34,6 +54,96 @@ function appendUnique(base: string[], additions: string[]): string[] {
 
 function sessionSummaryLine(session: Session): string {
   return `${session.id} | ${session.status} | ${session.task} | updated ${session.last_updated}`;
+}
+
+function normalizePathString(pathValue: string): string {
+  const trimmed = pathValue.trim();
+  return trimmed.replace(/[\\/]+$/, "");
+}
+
+function sessionMatchesProjectPath(session: Session, projectPath: string): boolean {
+  const sessionPath = normalizePathString(session.project_path);
+  const targetPath = normalizePathString(projectPath);
+
+  if (!sessionPath || !targetPath) {
+    return false;
+  }
+
+  return (
+    sessionPath === targetPath ||
+    sessionPath.startsWith(`${targetPath}/`) ||
+    targetPath.startsWith(`${sessionPath}/`)
+  );
+}
+
+function tokenizeContinueQuery(query: string): string[] {
+  const rawTokens = query
+    .toLowerCase()
+    .split(/[^a-z0-9_./-]+/g)
+    .map((token) => token.trim())
+    .filter((token) => token.length >= 2);
+
+  const filtered = rawTokens.filter(
+    (token) => !CONTINUE_QUERY_STOP_WORDS.has(token),
+  );
+
+  return [...new Set(filtered)];
+}
+
+function buildSessionSearchText(session: Session): string {
+  const recentProgress = session.progress
+    .slice(-8)
+    .map((entry) => entry.summary)
+    .join(" ");
+
+  return [
+    session.task,
+    session.current_step,
+    session.next_steps.join(" "),
+    session.notes,
+    session.error_context,
+    session.files_modified.join(" "),
+    session.files_created.join(" "),
+    recentProgress,
+  ]
+    .join(" ")
+    .toLowerCase();
+}
+
+function rankSessionsForContinueRequest(
+  sessions: Session[],
+  userRequest: string,
+): Array<{ session: Session; score: number }> {
+  const request = userRequest.trim().toLowerCase();
+  const requestTokens = tokenizeContinueQuery(request);
+
+  return sessions
+    .map((session, index) => {
+      const corpus = buildSessionSearchText(session);
+      let score = 0;
+
+      for (const token of requestTokens) {
+        if (corpus.includes(token)) {
+          score += token.length >= 6 ? 2 : 1;
+        }
+      }
+
+      if (request && session.task.toLowerCase().includes(request)) {
+        score += 4;
+      }
+      if (request && session.current_step.toLowerCase().includes(request)) {
+        score += 3;
+      }
+      if (session.status === "in_progress") {
+        score += 1;
+      }
+
+      // Bias toward newer sessions when scores tie.
+      score += Math.max(0, 0.001 - index * 0.000001);
+
+      return { session, score };
+    })
+    .sort((a, b) => b.score - a.score);
 }
 
 function buildSessionPayload(
@@ -79,6 +189,152 @@ export function createAiSwitchServer(): McpServer {
     name: "ai-switch-mcp-server",
     version: "1.0.0",
   });
+
+  server.registerTool(
+    "continue_task",
+    {
+      description:
+        "Use this when a user says continue/resume a feature. Auto-selects the best session and returns a ready continuation prompt.",
+      inputSchema: {
+        user_request: z
+          .string()
+          .optional()
+          .describe('Raw request like "continue auth feature".'),
+        session_id: z
+          .string()
+          .optional()
+          .describe("Optional explicit session ID override."),
+        project_path: z
+          .string()
+          .optional()
+          .describe("Optional explicit project path."),
+        target_assistant: z
+          .string()
+          .default("unknown")
+          .describe("Assistant that will continue the task."),
+        include_completed: z.boolean().default(false),
+        prefer_current_directory: z.boolean().default(true),
+        append_context_loaded_note: z.boolean().default(false),
+      },
+    },
+    async (args) => {
+      const explicitSessionId = args.session_id?.trim();
+      const explicitProjectPath = args.project_path?.trim();
+      const assistantName = args.target_assistant.trim();
+      const requestText = args.user_request?.trim() ?? "";
+      const inferredProjectPath = args.prefer_current_directory
+        ? process.cwd()
+        : undefined;
+      const resolvedProjectPath = explicitProjectPath || inferredProjectPath;
+
+      let selectedSession: Session | undefined;
+      let matchedBy = "";
+
+      if (explicitSessionId) {
+        selectedSession = getSession(explicitSessionId);
+        matchedBy = "explicit session_id";
+      }
+
+      const recentSessions = listSessions({
+        limit: 200,
+        status: "all",
+      }).filter(
+        (session) => args.include_completed || session.status !== "completed",
+      );
+
+      if (!selectedSession && resolvedProjectPath) {
+        const projectSessions = recentSessions.filter((session) =>
+          sessionMatchesProjectPath(session, resolvedProjectPath),
+        );
+
+        if (projectSessions.length > 0) {
+          if (requestText) {
+            const rankedByRequest = rankSessionsForContinueRequest(
+              projectSessions,
+              requestText,
+            );
+            if (rankedByRequest[0] && rankedByRequest[0].score > 0) {
+              selectedSession = rankedByRequest[0].session;
+              matchedBy = "project path + request text";
+            }
+          }
+
+          if (!selectedSession) {
+            selectedSession = projectSessions[0];
+            matchedBy = explicitProjectPath
+              ? "project path"
+              : "current directory";
+          }
+        }
+      }
+
+      if (!selectedSession && requestText) {
+        const rankedByRequest = rankSessionsForContinueRequest(
+          recentSessions,
+          requestText,
+        );
+        if (rankedByRequest[0] && rankedByRequest[0].score > 0) {
+          selectedSession = rankedByRequest[0].session;
+          matchedBy = "request text search";
+        }
+      }
+
+      if (!selectedSession && recentSessions.length > 0) {
+        selectedSession = recentSessions[0];
+        matchedBy = "latest active session";
+      }
+
+      if (!selectedSession) {
+        return errorResult(
+          "No matching session found to continue. Start one with start_session first.",
+        );
+      }
+
+      let finalSession = selectedSession;
+      if (args.append_context_loaded_note) {
+        const timestamp = nowIso();
+        const updated = updateSession(selectedSession.id, (session) => ({
+          ...session,
+          last_updated: timestamp,
+          progress: [
+            ...session.progress,
+            {
+              timestamp,
+              assistant: assistantName,
+              summary: requestText
+                ? `Loaded continuation context for request: ${requestText}`
+                : "Loaded continuation context.",
+            },
+          ],
+        }));
+        if (updated) {
+          finalSession = updated;
+        }
+      }
+
+      const handoffMarkdown = buildHandoffMarkdown(finalSession);
+      const baseResumePrompt = buildResumePrompt(finalSession, assistantName);
+      const requestAddon = requestText
+        ? `\n\nAdditional user continuation request:\n${requestText}\n\nPrioritize this request while staying aligned with current_step and next_steps.`
+        : "";
+      const resumePrompt = `${baseResumePrompt}${requestAddon}`;
+      const quickContinueInstruction = requestText
+        ? `Continue "${requestText}" using session ${finalSession.id}. Start from current_step, then execute next_steps.`
+        : `Continue task "${finalSession.task}" using session ${finalSession.id}. Start from current_step, then execute next_steps.`;
+
+      return textResult(
+        `Ready to continue with session ${sessionSummaryLine(finalSession)} (matched by ${matchedBy}).`,
+        {
+          session: finalSession,
+          matched_by: matchedBy,
+          resolved_project_path: resolvedProjectPath ?? null,
+          handoff_markdown: handoffMarkdown,
+          resume_prompt: resumePrompt,
+          quick_continue_instruction: quickContinueInstruction,
+        },
+      );
+    },
+  );
 
   server.registerTool(
     "start_session",

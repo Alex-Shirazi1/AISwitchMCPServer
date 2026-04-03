@@ -13,6 +13,7 @@ When one assistant runs out of credits, another one can continue with full conte
 
 ## Included MCP Tools
 
+- `continue_task` - one-call auto-continue tool for prompts like "continue auth feature".
 - `start_session` - create a new handoff session.
 - `append_progress` - append assistant progress to a session.
 - `update_session` - patch task metadata, notes, status, files, and optional progress.
@@ -126,6 +127,29 @@ Add:
 ```
 
 Then fully restart Claude Desktop.
+
+## Quick Continue (Minimal Prompting)
+
+The server includes `continue_task`, designed for short prompts like:
+
+- "continue the auth feature"
+- "resume payment webhook work"
+
+How it works:
+
+1. Tries explicit `session_id` if provided.
+2. Otherwise matches by `project_path` (or current working directory).
+3. Otherwise searches by your request text across recent sessions.
+4. Returns:
+   - `resume_prompt`
+   - `handoff_markdown`
+   - `quick_continue_instruction`
+
+In practice, tell the assistant:
+
+```text
+Use ai-switch continue_task for: "continue auth feature", then continue implementation.
+```
 
 ## Recommended Workflow
 
